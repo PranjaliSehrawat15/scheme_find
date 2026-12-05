@@ -44,7 +44,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Server-side check: confirm session validity and prevent stale/forged identity injection
       const { data: { user: verifiedUser }, error: userErr } = await supabase.auth.getUser();
       if (userErr || !verifiedUser || verifiedUser.id !== currentUser.id) {
-        console.warn("User session verification failed for self-healing.");
+        const errMsg = userErr?.message?.toLowerCase() ?? "";
+        const isNetworkUnavailable =
+          userErr?.name === "AuthRetryableFetchError" ||
+          errMsg.includes("failed to fetch") ||
+          errMsg.includes("unable to reach");
+        if (!isNetworkUnavailable) {
+          console.warn("User session verification failed for self-healing.");
+        }
         return;
       }
 
@@ -88,7 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
     } catch (e) {
-      console.error("Error in ensureUserProfile self-healing:", e);
+      console.warn("Error in ensureUserProfile self-healing:", e);
     } finally {
       inFlightSyncRef.current = null;
     }

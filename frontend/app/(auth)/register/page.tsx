@@ -164,7 +164,18 @@ export default function RegisterPage() {
               <p className="mt-2 text-sm text-slate-blue">Check your email to confirm your account, then sign in to complete your profile.</p>
             </div>
           ) : (
-            <div className="rg-card mt-6 rounded-2xl border border-ink-navy/10 bg-white p-6 shadow-sm sm:p-8">
+            <form
+              noValidate
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (step < steps.length - 1) {
+                  if (canProceed()) setStep(step + 1);
+                } else {
+                  void handleSubmit();
+                }
+              }}
+              className="rg-card mt-6 rounded-2xl border border-ink-navy/10 bg-white p-6 shadow-sm sm:p-8"
+            >
               {step === 0 && (
                 <div className="space-y-4">
                   <h2 className="font-display text-xl font-semibold text-ink-navy">Create your account</h2>
@@ -221,7 +232,7 @@ export default function RegisterPage() {
                 <div className="space-y-4">
                   <h2 className="font-display text-xl font-semibold text-ink-navy">Economic indicators</h2>
                   <p className="text-sm text-slate-blue">Used to determine means-tested scheme eligibility.</p>
-                  <Input label="Annual household income (₹)" type="number" placeholder="e.g. 300000" value={form.annual_income} onChange={(e) => update("annual_income", e.target.value)} />
+                  <Input label="Annual household income (₹)" type="number" min={0} step="any" placeholder="e.g. 300000" value={form.annual_income} onChange={(e) => update("annual_income", e.target.value)} />
                   <div className="space-y-1.5">
                     <label className="block text-sm font-medium text-ink-navy">Occupation</label>
                     <select className="block w-full rounded-lg border-2 border-ink-navy/15 bg-white px-3.5 py-2.5 text-sm text-ink-navy focus:border-signal-orange focus:outline-none" value={form.occupation} onChange={(e) => update("occupation", e.target.value as CitizenProfile["occupation"] | "")}>
@@ -247,8 +258,8 @@ export default function RegisterPage() {
                       <option value="postgraduate">Postgraduate</option>
                     </select>
                   </div>
-                  <Input label="Family size" type="number" placeholder="e.g. 4" value={form.family_size} onChange={(e) => update("family_size", e.target.value)} />
-                  <Input label="Land owned (acres)" type="number" placeholder="e.g. 2" value={form.land_owned_acres} onChange={(e) => update("land_owned_acres", e.target.value)} />
+                  <Input label="Family size" type="number" min={1} placeholder="e.g. 4" value={form.family_size} onChange={(e) => update("family_size", e.target.value)} />
+                  <Input label="Land owned (acres)" type="number" min={0} step="any" placeholder="e.g. 2.5" value={form.land_owned_acres} onChange={(e) => update("land_owned_acres", e.target.value)} />
                   <div className="space-y-3">
                     <label className="flex items-center gap-3 rounded-lg bg-warm-paper/50 px-4 py-3">
                       <input type="checkbox" className="h-4 w-4 rounded border-ink-navy/20 text-signal-orange focus:ring-signal-orange" checked={form.has_bpl_card} onChange={(e) => update("has_bpl_card", e.target.checked)} />
@@ -305,23 +316,23 @@ export default function RegisterPage() {
               {/* Navigation */}
               <div className="mt-6 flex justify-between">
                 {step > 0 ? (
-                  <Button variant="ghost" onClick={() => setStep(step - 1)} disabled={busy}>
+                  <Button type="button" variant="ghost" onClick={() => setStep(step - 1)} disabled={busy}>
                     <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}><path d="M19 12H5M12 19l-7-7 7-7" /></svg>
                     Back
                   </Button>
                 ) : <div />}
                 {step < steps.length - 1 ? (
-                  <Button onClick={() => setStep(step + 1)} disabled={!canProceed()}>
+                  <Button type="submit" disabled={!canProceed()}>
                     Continue
                     <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}><path d="M5 12h14M12 5l7 7-7 7" /></svg>
                   </Button>
                 ) : (
-                  <Button onClick={handleSubmit} disabled={busy}>
+                  <Button type="submit" disabled={busy}>
                     {busy ? "Creating account…" : "Create account"}
                   </Button>
                 )}
               </div>
-            </div>
+            </form>
           )}
 
           <p className="mt-6 text-center text-sm text-slate-blue">

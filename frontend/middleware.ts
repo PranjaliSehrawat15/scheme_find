@@ -1,5 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { type NextRequest, NextResponse } from "next/server";
+import { resilientSupabaseFetch } from "@/lib/supabase-fetch";
 
 const protectedRoutes = [
   "/dashboard",
@@ -78,6 +79,9 @@ export async function middleware(request: NextRequest) {
   let response = NextResponse.next({ request });
 
   const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
+    global: {
+      fetch: resilientSupabaseFetch,
+    },
     cookies: {
       getAll() {
         return request.cookies.getAll();
@@ -92,9 +96,21 @@ export async function middleware(request: NextRequest) {
     },
   });
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  let user = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const authResult = await Promise.race([
+      supabase.auth.getUser().then((res) => res.data.user),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 2500);
+      }),
+    ]);
+    user = authResult;
+  } catch {
+    user = null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   if (isProtectedRoute && !user) {
     const redirectUrl = request.nextUrl.clone();

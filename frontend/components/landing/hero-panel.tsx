@@ -98,7 +98,7 @@ export function HeroPanel() {
         });
 
         const statNums = statsRef.current?.querySelectorAll(".hp-stat-num");
-        if (statNums) {
+        if (statNums && statNums.length > 0) {
           gsap.fromTo(statNums, { textContent: 0 }, {
             textContent: 1,
             duration: 1.2,

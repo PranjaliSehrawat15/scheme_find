@@ -175,28 +175,58 @@ function filterSchemes(schemes: Scheme[], query?: string): Scheme[] {
   );
 }
 
+let localSchemesPromise: Promise<Scheme[]> | null = null;
+
+async function loadLocalSchemes(): Promise<Scheme[]> {
+  if (typeof window === "undefined") return [];
+  if (!localSchemesPromise) {
+    localSchemesPromise = fetch("/schemes.json")
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Failed to load schemes.json: ${res.status}`);
+        const data = (await res.json()) as Record<string, unknown>[];
+        return (Array.isArray(data) ? data : []).map(rawSchemeToScheme);
+      })
+      .catch(() => {
+        localSchemesPromise = null;
+        return [];
+      });
+  }
+  return localSchemesPromise;
+}
+
 export async function searchSchemes(query?: string, page = 1, pageSize = 60): Promise<Scheme[]> {
-  // 1. Backend API (falls through if not available)
-  try {
-    const qs = query ? `?q=${encodeURIComponent(query)}` : "";
-    return await fetchApi<Scheme[]>(`/api/schemes/search${qs}`);
-  } catch { /* fall through */ }
+  const trimmed = query?.trim();
+  const safePage = Math.max(1, page);
+  const start = (safePage - 1) * pageSize;
+
+  // 1. Backend API (requires non-empty q; falls through if unavailable)
+  if (trimmed) {
+    try {
+      const payload = await fetchApi<Scheme[] | { results?: Record<string, unknown>[] }>(
+        `/api/schemes/search?q=${encodeURIComponent(trimmed)}`
+      );
+      const list = Array.isArray(payload) ? payload : payload?.results ?? [];
+      return list.slice(start, start + pageSize).map((s) => rawSchemeToScheme(s as Record<string, unknown>));
+    } catch { /* fall through */ }
+  }
 
   // 2. Supabase with explicit pagination
   try {
     const { supabase: sb } = await import("@/lib/supabase");
     if (!sb) throw new Error("Supabase not configured");
-    const from = (page - 1) * pageSize;
-    const to = from + pageSize - 1;
+    const to = start + pageSize - 1;
     let q = sb.from("schemes").select("*").eq("is_active", true);
-    if (query) {
-      q = q.or(`scheme_name.ilike.%${query}%,scheme_category.ilike.%${query}%,issuing_authority.ilike.%${query}%,benefit_summary.ilike.%${query}%`);
+    if (trimmed) {
+      q = q.or(`scheme_name.ilike.%${trimmed}%,scheme_category.ilike.%${trimmed}%,issuing_authority.ilike.%${trimmed}%,benefit_summary.ilike.%${trimmed}%`);
     }
-    const { data, error } = await q.order("scheme_name").range(from, to);
+    const { data, error } = await q.order("scheme_name").range(start, to);
     if (error) throw error;
     return (data || []).map(rawSchemeToScheme);
   } catch { /* fall through */ }
-  return [];
+
+  // 3. Static public dataset fallback when both backend search and Supabase are unavailable
+  const all = filterSchemes(await loadLocalSchemes(), trimmed);
+  return all.slice(start, start + pageSize);
 }
 
 /** Fetches ALL schemes across multiple pages (bypasses Supabase 1000-row limit) */
@@ -205,8 +235,15 @@ export async function fetchAllSchemes(): Promise<{ schemes: Scheme[]; total: num
     const { supabase: sb } = await import("@/lib/supabase");
     if (!sb) throw new Error("Supabase not configured");
     // First get count
-    const { count } = await sb.from("schemes").select("*", { count: "exact", head: true }).eq("is_active", true);
+    const { count, error: countErr } = await sb
+      .from("schemes")
+      .select("*", { count: "exact", head: true })
+      .eq("is_active", true);
+    if (countErr) throw countErr;
     const total = count ?? 0;
+    if (total === 0) {
+      return { schemes: [], total: 0 };
+    }
     const pageSize = 1000;
     const pages = Math.ceil(total / pageSize);
     const results: Scheme[] = [];
@@ -217,11 +254,14 @@ export async function fetchAllSchemes(): Promise<{ schemes: Scheme[]; total: num
         .eq("is_active", true)
         .order("scheme_name")
         .range(p * pageSize, (p + 1) * pageSize - 1);
-      if (error) break;
+      if (error) throw error;
       results.push(...(data || []).map(rawSchemeToScheme));
     }
     return { schemes: results, total };
-  } catch { return { schemes: [], total: 0 }; }
+  } catch {
+    const local = await loadLocalSchemes();
+    return { schemes: local, total: local.length };
+  }
 }
 
 
