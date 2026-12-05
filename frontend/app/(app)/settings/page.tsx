@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
+import { formatAuthError } from "@/contexts/AuthContext";
 import { useTheme } from "@/contexts/ThemeContext";
 import { API_URL } from "@/lib/api";
 
@@ -321,7 +322,7 @@ export default function SettingsPage() {
       if (!supabase) throw new Error("Supabase is not configured.");
       const { error } = await supabase.auth.updateUser({ password: newPassword });
       if (error) {
-        setPasswordError(error.message);
+        setPasswordError(formatAuthError(error));
       } else {
         setPasswordSuccess(true);
         setNewPassword("");
@@ -351,7 +352,7 @@ export default function SettingsPage() {
       if (!supabase) throw new Error("Supabase is not configured.");
       const { error } = await supabase.auth.updateUser({ email: newEmail });
       if (error) {
-        setEmailError(error.message);
+        setEmailError(formatAuthError(error));
       } else {
         setEmailSuccess(true);
         setNewEmail("");

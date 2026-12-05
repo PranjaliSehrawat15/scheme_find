@@ -6,6 +6,27 @@ import type { User, Session } from "@supabase/supabase-js";
 import { useRouter } from "next/navigation";
 
 const CONFIG_ERR = "Supabase not configured. Contact the administrator.";
+const NETWORK_ERR =
+  "Unable to connect to the authentication service. Please check your internet connection and try again, or contact the administrator if the issue persists.";
+
+export function formatAuthError(err: unknown): string {
+  if (!err || typeof err !== "object") return NETWORK_ERR;
+  const authErr = err as { message?: unknown; name?: unknown; status?: unknown };
+  const msg = typeof authErr.message === "string" ? authErr.message.trim() : "";
+  const lower = msg.toLowerCase();
+  if (
+    !msg ||
+    msg === "{}" ||
+    authErr.name === "AuthRetryableFetchError" ||
+    authErr.status === 0 ||
+    (typeof authErr.status === "number" && authErr.status >= 500) ||
+    lower.includes("failed to fetch") ||
+    lower.includes("network_unavailable")
+  ) {
+    return NETWORK_ERR;
+  }
+  return msg;
+}
 
 type AuthState = {
   user: User | null;
@@ -179,7 +200,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!supabase) return { error: CONFIG_ERR };
     try {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
-      if (error) return { error: error.message };
+      if (error) return { error: formatAuthError(error) };
       const target = redirectPath || "/dashboard";
       router.refresh();
       if (typeof window !== "undefined") {
@@ -189,7 +210,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       return {};
     } catch (e) {
-      return { error: e instanceof Error ? e.message : CONFIG_ERR };
+      return { error: formatAuthError(e) };
     }
   }, [router]);
 
@@ -211,10 +232,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           },
         },
       });
-      if (error) return { error: error.message };
+      if (error) return { error: formatAuthError(error) };
       return { data };
     } catch (e) {
-      return { error: e instanceof Error ? e.message : CONFIG_ERR };
+      return { error: formatAuthError(e) };
     }
   }, []);
 
