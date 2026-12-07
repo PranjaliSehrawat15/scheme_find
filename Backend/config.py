@@ -8,14 +8,23 @@ variable NAMES and safe non-secret defaults appear in code.
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlparse
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
-from pathlib import Path
-
 _ENV_FILE = Path(__file__).parent / ".env"
+_PLACEHOLDER_PREFIXES = ("placeholder_", "your_")
+
+
+def is_placeholder_value(value: str | None) -> bool:
+    """Return True when a secret/config value is empty or an example placeholder."""
+    if not value:
+        return True
+    normalized = value.strip().lower()
+    return not normalized or normalized.startswith(_PLACEHOLDER_PREFIXES)
+
 
 class Settings(BaseSettings):
     """Typed application settings, populated from the environment."""
@@ -25,6 +34,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",  # ignore unrelated env vars in the process
         case_sensitive=False,
+        str_strip_whitespace=True,
     )
 
     # --- Core app ---
@@ -57,15 +67,56 @@ class Settings(BaseSettings):
     request_cache_ttl_seconds: int = Field(default=1800)  # 30 minutes
     request_cache_max_size: int = Field(default=1000)
 
-    # --- Supabase & OCR ---
-    supabase_url: str = "https://kllduyiimpumgmylngoj.supabase.co"
-    supabase_service_role_key: str = "placeholder_service_role_key"
-    supabase_jwt_secret: str = "placeholder_jwt_secret"
-    ocr_space_api_key: str = "helloworld"
-    internal_api_secret: str = "placeholder_internal_api_secret"
+    # --- Supabase & OCR (must be set via Backend/.env or platform env vars) ---
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
+    supabase_jwt_secret: str = ""
+    ocr_space_api_key: str = ""
+    internal_api_secret: str = ""
 
+    @field_validator("supabase_url")
+    @classmethod
+    def _normalize_supabase_url(cls, v: str) -> str:
+        """Strip whitespace and trailing slashes from SUPABASE_URL."""
+        return v.strip().rstrip("/")
 
-
+    @model_validator(mode="after")
+    def _validate_production_secrets(self) -> Settings:
+        """Fail fast on startup if production runs with weak, missing, or local config."""
+        if not self.is_production:
+            return self
+        invalid: set[str] = set()
+        if self.debug:
+            invalid.add("DEBUG")
+        required = {
+            "SUPABASE_URL": self.supabase_url,
+            "SUPABASE_SERVICE_ROLE_KEY": self.supabase_service_role_key,
+            "INTERNAL_API_SECRET": self.internal_api_secret,
+        }
+        for key, value in required.items():
+            if is_placeholder_value(value):
+                invalid.add(key)
+        if self.internal_api_secret and len(self.internal_api_secret) < 16:
+            invalid.add("INTERNAL_API_SECRET")
+        if self.supabase_url:
+            parsed = urlparse(self.supabase_url)
+            if parsed.scheme != "https" or not parsed.netloc:
+                invalid.add("SUPABASE_URL")
+        if self.supabase_jwt_secret and is_placeholder_value(self.supabase_jwt_secret):
+            invalid.add("SUPABASE_JWT_SECRET")
+        origins = self.cors_origins
+        if not origins or any(
+            (parsed_origin := urlparse(origin)).scheme not in ("https", "http")
+            or not parsed_origin.netloc
+            or parsed_origin.hostname in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+            for origin in origins
+        ):
+            invalid.add("ALLOWED_ORIGINS")
+        if invalid:
+            raise ValueError(
+                f"Invalid or missing production settings: {', '.join(sorted(invalid))}"
+            )
+        return self
 
     @field_validator("allowed_origins")
     @classmethod
@@ -83,12 +134,12 @@ class Settings(BaseSettings):
 
     @property
     def is_production(self) -> bool:
-        return self.environment.lower() == "production"
+        return self.environment.strip().lower() == "production"
 
     @property
     def llm_active(self) -> bool:
-        """LLM polish is used only when explicitly enabled AND a key is present."""
-        return bool(self.llm_enabled and self.groq_api_key)
+        """LLM polish is used only when explicitly enabled AND a real key is present."""
+        return bool(self.llm_enabled and not is_placeholder_value(self.groq_api_key))
 
 
 @lru_cache(maxsize=1)

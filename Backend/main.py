@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-import jwt
 from contextlib import asynccontextmanager
 
 import structlog
@@ -37,7 +36,13 @@ from .core.request_cache import RequestCache
 from .core.scheme_loader import load_schemes
 from .core.security import build_limiter, configure_cors
 from .core.supabase_client import get_service_role_client
-from .core.auth import AuthenticatedUser, get_current_user, get_current_user_client, verify_internal_secret
+from .core.auth import (
+    AuthenticatedUser,
+    decode_token_claims,
+    get_current_user,
+    get_current_user_client,
+    verify_internal_secret,
+)
 from .llm.groq_client import GroqClient
 from .models.enums import ErrorCode, ProcessingStatus, GOV_ID_KEYS, Gender, Occupation, SocialCategory, DisabilityStatus, EducationLevel
 from .models.response_models import (
@@ -1119,23 +1124,25 @@ def _register_routes(app: FastAPI) -> None:
         body: dict,
         authorization: str | None = Header(None, alias="Authorization")
     ):
-        if not authorization or not authorization.startswith("Bearer "):
-            return JSONResponse(
-                status_code=401,
-                content=_error_payload("Bearer token required", ErrorCode.INVALID_INPUT)
-            )
-        token = authorization.split(" ")[1]
-        settings = get_settings()
         try:
-            payload = jwt.decode(token, settings.supabase_jwt_secret, algorithms=["HS256"], audience="authenticated")
-            app_meta = payload.get("app_metadata", {})
-            user_meta = payload.get("user_metadata", {})
-            is_admin = app_meta.get("is_admin") or user_meta.get("is_admin") or payload.get("email") in ("admin@schemefind.in",)
+            _, payload = await asyncio.to_thread(decode_token_claims, authorization)
+            app_meta = payload.get("app_metadata")
+            # Never trust user_metadata for role checks — users can mutate it via client SDK.
+            is_admin = (
+                isinstance(app_meta, dict) and bool(app_meta.get("is_admin"))
+            ) or payload.get("email") in ("admin@schemefind.in",)
             if not is_admin:
                 return JSONResponse(
                     status_code=403,
                     content=_error_payload("Forbidden: Admin access required", ErrorCode.INVALID_INPUT)
                 )
+        except HTTPException as err:
+            logger.error("admin_jwt_failed", error=err.detail)
+            err_code = ErrorCode.INTERNAL_ERROR if err.status_code >= 500 else ErrorCode.INVALID_INPUT
+            return JSONResponse(
+                status_code=err.status_code,
+                content=_error_payload(err.detail, err_code)
+            )
         except Exception as err:
             logger.error("admin_jwt_failed", error=str(err))
             return JSONResponse(
@@ -1458,15 +1465,7 @@ RULES:
                 supabase.table("schemes").select("id").limit(1).execute()
         except Exception as e:
             logger.warning("Primary Supabase keep-alive ping failed in health check", error=str(e))
-            
-        # Ping Interview Ace Supabase project to prevent it from pausing too
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=5) as client:
-                await client.get("https://hlnktgwunsoeobtbbfvz.supabase.co/auth/v1/health")
-        except Exception as e:
-            logger.warning("Interview Ace Supabase keep-alive ping failed", error=str(e))
-            
+
         return HealthResponse(status="ok", agents_online=list(AGENTS_ONLINE))
 
 

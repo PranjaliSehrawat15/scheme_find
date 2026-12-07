@@ -1,0 +1,314 @@
+"""Tests for configuration defaults, production secret validation, and auth hardening."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import json
+from types import SimpleNamespace
+
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import HTTPException
+from httpx import ASGITransport, AsyncClient
+import jwt
+from pydantic import ValidationError
+import pytest
+
+import Backend.core.auth as auth_module
+from Backend.config import Settings, get_settings
+from Backend.main import create_app
+
+
+_ISOLATED_ENV_VARS = (
+    "ENVIRONMENT",
+    "DEBUG",
+    "ALLOWED_ORIGINS",
+    "GROQ_API_KEY",
+    "LLM_ENABLED",
+    "SUPABASE_URL",
+    "SUPABASE_SERVICE_ROLE_KEY",
+    "SUPABASE_JWT_SECRET",
+    "OCR_SPACE_API_KEY",
+    "INTERNAL_API_SECRET",
+)
+
+_VALID_PROD_KWARGS = {
+    "_env_file": None,
+    "environment": "production",
+    "debug": False,
+    "allowed_origins": "https://schemefind.vercel.app",
+    "supabase_url": "https://example.supabase.co",
+    "supabase_service_role_key": "real_service_role_key_value",
+    "internal_api_secret": "real_internal_secret_32_bytes!",
+}
+
+
+@pytest.fixture
+def isolated_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Clear env vars that may come from host shell or local Backend/.env."""
+    for key in _ISOLATED_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_settings_defaults_contain_no_hardcoded_urls_or_placeholders(
+    isolated_env: None,
+) -> None:
+    settings = Settings(_env_file=None, groq_api_key="your_groq_api_key_here")
+
+    assert settings.supabase_url == ""
+    assert settings.supabase_service_role_key == ""
+    assert settings.supabase_jwt_secret == ""
+    assert settings.ocr_space_api_key == ""
+    assert settings.internal_api_secret == ""
+    assert settings.llm_active is False
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    ["supabase_url", "supabase_service_role_key", "internal_api_secret"],
+)
+@pytest.mark.parametrize("bad_value", ["", "   ", "PLACEHOLDER_secret", " your_value "])
+def test_production_requires_critical_secrets(
+    isolated_env: None, missing_field: str, bad_value: str
+) -> None:
+    kwargs = {**_VALID_PROD_KWARGS, missing_field: bad_value}
+
+    with pytest.raises(ValidationError):
+        Settings(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    ["http://example.supabase.co", "https://", "ftp://example.supabase.co", "not-a-url"],
+)
+def test_production_rejects_insecure_or_invalid_supabase_url(
+    isolated_env: None, bad_url: str
+) -> None:
+    kwargs = {**_VALID_PROD_KWARGS, "supabase_url": bad_url}
+
+    with pytest.raises(ValidationError):
+        Settings(**kwargs)
+
+
+def test_production_normalizes_trailing_slash_on_supabase_url(
+    isolated_env: None,
+) -> None:
+    settings = Settings(
+        **{**_VALID_PROD_KWARGS, "supabase_url": "  https://example.supabase.co/  "}
+    )
+    assert settings.supabase_url == "https://example.supabase.co"
+
+
+def test_production_rejects_placeholder_jwt_secret_and_short_internal_secret(
+    isolated_env: None,
+) -> None:
+    with pytest.raises(ValidationError):
+        Settings(**{**_VALID_PROD_KWARGS, "supabase_jwt_secret": "placeholder_jwt_secret"})
+
+    with pytest.raises(ValidationError):
+        Settings(**{**_VALID_PROD_KWARGS, "internal_api_secret": "too_short"})
+
+
+@pytest.mark.parametrize(
+    "bad_origins",
+    [
+        "",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://[::1]:3000",
+        "localhost:3000",
+        "ftp://schemefind.vercel.app",
+    ],
+)
+def test_production_rejects_local_or_malformed_origins_and_debug_mode(
+    isolated_env: None,
+    bad_origins: str,
+) -> None:
+    with pytest.raises(ValidationError):
+        Settings(**{**_VALID_PROD_KWARGS, "allowed_origins": bad_origins})
+
+    with pytest.raises(ValidationError):
+        Settings(**{**_VALID_PROD_KWARGS, "debug": True})
+
+
+def test_production_accepts_valid_config_without_optional_keys(
+    isolated_env: None,
+) -> None:
+    settings = Settings(**{**_VALID_PROD_KWARGS, "environment": " PRODUCTION "})
+
+    assert settings.is_production is True
+    assert settings.supabase_jwt_secret == ""
+    assert settings.ocr_space_api_key == ""
+
+
+def test_allowed_origins_rejects_wildcard(isolated_env: None) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, allowed_origins="*")
+
+
+@pytest.mark.parametrize(
+    "configured_secret,header_value",
+    [
+        ("", None),
+        ("", ""),
+        ("", "anything"),
+        ("   ", "   "),
+        ("placeholder_internal_api_secret", "placeholder_internal_api_secret"),
+        ("top_secret_32_byte_value", None),
+        ("top_secret_32_byte_value", "wrong_secret"),
+        ("top_secret_32_byte_value", "héllo-non-ascii"),
+    ],
+)
+def test_verify_internal_secret_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    configured_secret: str,
+    header_value: str | None,
+) -> None:
+    monkeypatch.setattr(
+        auth_module,
+        "get_settings",
+        lambda: SimpleNamespace(internal_api_secret=configured_secret),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        auth_module.verify_internal_secret(header_value)
+    assert exc_info.value.status_code == 401
+
+
+def test_verify_internal_secret_accepts_matching_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "top_secret_32_byte_value"
+    monkeypatch.setattr(
+        auth_module,
+        "get_settings",
+        lambda: SimpleNamespace(internal_api_secret=secret),
+    )
+
+    assert auth_module.verify_internal_secret(secret) is None
+
+
+def test_decode_token_claims_requires_supabase_url_for_jwks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        auth_module,
+        "get_settings",
+        lambda: SimpleNamespace(supabase_url="", supabase_jwt_secret=""),
+    )
+    monkeypatch.setattr(auth_module, "_jwks_cache", None)
+    monkeypatch.setattr(jwt, "get_unverified_header", lambda _t: {"alg": "ES256", "kid": "k1"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        auth_module.decode_token_claims("Bearer dummy.token.value")
+    assert exc_info.value.status_code == 500
+
+
+def test_decode_token_claims_handles_invalid_jwk_key_and_kid_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    jwk_dict = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key()))
+    jwk_dict["kid"] = "rotated-kid"
+    token = jwt.encode(
+        {"sub": "user-ec-1", "aud": "authenticated"},
+        private_key,
+        algorithm="ES256",
+        headers={"kid": "rotated-kid"},
+    )
+
+    # First verify malformed/mismatched JWK turns jwt.InvalidKeyError into HTTP 401 (never 500).
+    monkeypatch.setattr(
+        auth_module,
+        "get_settings",
+        lambda: SimpleNamespace(
+            supabase_url="https://mock.supabase.co", supabase_jwt_secret=""
+        ),
+    )
+    bad_jwks = {"keys": [{"kid": "rotated-kid", "kty": "EC", "crv": "P-256", "x": "bad", "y": "bad"}]}
+    monkeypatch.setattr(auth_module, "_get_jwks", lambda _url, force_refresh=False: bad_jwks)
+
+    with pytest.raises(HTTPException) as exc_info:
+        auth_module.decode_token_claims(f"Bearer {token}")
+    assert exc_info.value.status_code == 401
+
+    # Now verify stale cache triggers force_refresh=True once and succeeds with rotated key.
+    calls: list[bool] = []
+
+    def _fake_get_jwks(_url: str, force_refresh: bool = False) -> dict:
+        calls.append(force_refresh)
+        if not force_refresh:
+            return {"keys": [{"kid": "old-kid", "kty": "EC"}]}
+        return {"keys": [jwk_dict]}
+
+    monkeypatch.setattr(auth_module, "_get_jwks", _fake_get_jwks)
+    _, claims = auth_module.decode_token_claims(f"Bearer {token}")
+    assert claims["sub"] == "user-ec-1"
+    assert calls == [False, True]
+
+
+async def test_admin_endpoint_rejects_user_metadata_and_allows_app_metadata(
+    isolated_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    jwt_secret = "test_admin_hs256_secret_at_least_32_bytes"
+    monkeypatch.setattr("Backend.main.get_settings", lambda: Settings(_env_file=None))
+    monkeypatch.setattr(
+        auth_module,
+        "get_settings",
+        lambda: SimpleNamespace(
+            supabase_jwt_secret=jwt_secret,
+            supabase_url="https://mock.supabase.co",
+        ),
+    )
+
+    app = create_app()
+    user_meta_forged = jwt.encode(
+        {
+            "sub": "user-uuid",
+            "email": "attacker@example.com",
+            "user_metadata": {"is_admin": True},
+            "aud": "authenticated",
+        },
+        jwt_secret,
+        algorithm="HS256",
+    )
+    app_meta_admin = jwt.encode(
+        {
+            "sub": "admin-uuid",
+            "email": "ops@example.com",
+            "app_metadata": {"is_admin": True},
+            "aud": "authenticated",
+        },
+        jwt_secret,
+        algorithm="HS256",
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        forged_resp = await client.post(
+            "/api/admin/schemes",
+            json={"scheme_id": "forged-1", "scheme_name": "Forged Scheme"},
+            headers={"Authorization": f"Bearer {user_meta_forged}"},
+        )
+        assert forged_resp.status_code == 403
+
+        admin_resp = await client.post(
+            "/api/admin/schemes",
+            json={
+                "scheme_id": "admin-appmeta-1",
+                "scheme_name": "Admin AppMeta Scheme",
+                "scheme_category": "agriculture",
+                "issuing_authority": "Admin Ministry",
+                "eligibility_rules": {},
+                "benefit_summary": "Summary",
+                "benefit_value_estimate": "₹1000",
+                "required_documents": [],
+                "application_url": "https://example.gov.in",
+            },
+            headers={"Authorization": f"Bearer {app_meta_admin}"},
+        )
+        assert admin_resp.status_code == 200
+        assert admin_resp.json()["status"] == "created"
