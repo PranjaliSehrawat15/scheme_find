@@ -312,3 +312,115 @@ async def test_admin_endpoint_rejects_user_metadata_and_allows_app_metadata(
         )
         assert admin_resp.status_code == 200
         assert admin_resp.json()["status"] == "created"
+
+
+async def test_cors_allows_delete_preflight_for_trusted_origin(
+    isolated_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "Backend.main.get_settings",
+        lambda: Settings(_env_file=None, allowed_origins="https://schemefind.example.com"),
+    )
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        allowed_resp = await client.options(
+            "/api/user",
+            headers={
+                "Origin": "https://schemefind.example.com",
+                "Access-Control-Request-Method": "DELETE",
+                "Access-Control-Request-Headers": "Authorization, Content-Type",
+            },
+        )
+        assert allowed_resp.status_code == 200
+        assert allowed_resp.headers.get("access-control-allow-origin") == "https://schemefind.example.com"
+        assert allowed_resp.headers.get("access-control-allow-credentials") == "true"
+        allow_methods = {
+            m.strip() for m in allowed_resp.headers.get("access-control-allow-methods", "").split(",")
+        }
+        assert allow_methods == {"GET", "POST", "DELETE", "OPTIONS"}
+
+        disallowed_method_resp = await client.options(
+            "/api/user",
+            headers={
+                "Origin": "https://schemefind.example.com",
+                "Access-Control-Request-Method": "PUT",
+            },
+        )
+        assert disallowed_method_resp.status_code == 400
+
+        blocked_resp = await client.options(
+            "/api/user",
+            headers={
+                "Origin": "https://evil.example.com",
+                "Access-Control-Request-Method": "DELETE",
+                "Access-Control-Request-Headers": "Authorization, Content-Type",
+            },
+        )
+        assert blocked_resp.status_code == 400
+        assert "access-control-allow-origin" not in blocked_resp.headers
+
+
+async def test_delete_user_endpoint_and_cors_headers(
+    isolated_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Backend.core.supabase_client as sc
+
+    jwt_secret = "test_delete_hs256_secret_at_least_32_bytes"
+    settings_stub = Settings(
+        _env_file=None,
+        allowed_origins="https://schemefind.example.com",
+        supabase_url="https://mock.supabase.co",
+        supabase_service_role_key="mock_service_key",
+        supabase_jwt_secret=jwt_secret,
+    )
+    monkeypatch.setattr("Backend.main.get_settings", lambda: settings_stub)
+    monkeypatch.setattr(auth_module, "get_settings", lambda: settings_stub)
+
+    app = create_app()
+    user_token = jwt.encode(
+        {"sub": "mocked_user_uuid", "email": "user@example.com", "aud": "authenticated"},
+        jwt_secret,
+        algorithm="HS256",
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        unauth_resp = await client.delete(
+            "/api/user",
+            headers={"Origin": "https://schemefind.example.com"},
+        )
+        assert unauth_resp.status_code == 401
+        assert "detail" in unauth_resp.json()
+        assert unauth_resp.headers.get("access-control-allow-origin") == "https://schemefind.example.com"
+
+        ok_resp = await client.delete(
+            "/api/user",
+            headers={
+                "Origin": "https://schemefind.example.com",
+                "Authorization": f"Bearer {user_token}",
+            },
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["status"] == "success"
+        assert ok_resp.headers.get("access-control-allow-origin") == "https://schemefind.example.com"
+        assert sc.get_service_role_client().deleted_user_ids == ["mocked_user_uuid"]
+
+        # Verify backend 500 error shape (_error_payload's error_message) + CORS header on failure.
+        def _fail_delete(_user_id: str) -> None:
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(sc.get_service_role_client().auth.admin, "delete_user", _fail_delete)
+        err_resp = await client.delete(
+            "/api/user",
+            headers={
+                "Origin": "https://schemefind.example.com",
+                "Authorization": f"Bearer {user_token}",
+            },
+        )
+        assert err_resp.status_code == 500
+        assert "error_message" in err_resp.json()
+        assert err_resp.headers.get("access-control-allow-origin") == "https://schemefind.example.com"

@@ -274,7 +274,11 @@ export default function SettingsPage() {
     setDeleteBusy(true);
     setDeleteError("");
     try {
-      const token = session?.access_token || "";
+      const token = session?.access_token;
+      if (!token) {
+        setDeleteError("Your session has expired. Please sign in again.");
+        return;
+      }
       const res = await fetch(`${API_URL}/api/user`, {
         method: "DELETE",
         headers: {
@@ -287,18 +291,18 @@ export default function SettingsPage() {
         let errorMsg = "Failed to delete account";
         try {
           const data = await res.json();
-          errorMsg = data.message || errorMsg;
+          errorMsg = data.error_message || data.detail || data.message || errorMsg;
         } catch { /* fallback */ }
         throw new Error(errorMsg);
       }
 
       setShowDeleteModal(false);
       await signOut("/login");
-    } catch (err: any) {
-      if (err.name === "TypeError" || err.message?.includes("fetch")) {
-        setDeleteError("Unable to connect to backend server. Please ensure the backend is running on port 8000.");
+    } catch (err: unknown) {
+      if (err instanceof TypeError) {
+        setDeleteError("Unable to connect to the server. Please check your connection and try again.");
       } else {
-        setDeleteError(err.message || "Failed to delete account");
+        setDeleteError(err instanceof Error && err.message ? err.message : "Failed to delete account");
       }
     } finally {
       setDeleteBusy(false);

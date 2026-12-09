@@ -189,9 +189,24 @@ class MockSupabaseStorage:
         return {"signedURL": f"https://mocked-signed-url.com/{path}?token=mock"}
 
 
+class _MockSupabaseAuthAdmin:
+    def __init__(self, deleted_user_ids: list[str]) -> None:
+        self._deleted_user_ids = deleted_user_ids
+
+    def delete_user(self, user_id: str) -> None:
+        self._deleted_user_ids.append(user_id)
+
+
+class _MockSupabaseAuth:
+    def __init__(self, deleted_user_ids: list[str]) -> None:
+        self.admin = _MockSupabaseAuthAdmin(deleted_user_ids)
+
+
 class MockSupabaseClient:
     def __init__(self):
         self.storage = MockSupabaseStorage()
+        self.deleted_user_ids: list[str] = []
+        self.auth = _MockSupabaseAuth(self.deleted_user_ids)
         self.db = {
             "schemes": SCHEMES_DB_DATA,
             "documents": [
@@ -249,6 +264,7 @@ class MockSupabaseClient:
 
 @pytest.fixture(autouse=True)
 def mock_supabase_client(monkeypatch):
+    import Backend.core.auth as auth_mod
     import Backend.core.supabase_client as sc
     import Backend.main as main_mod
     import Backend.core.scheme_loader as scheme_loader_mod
@@ -257,6 +273,7 @@ def mock_supabase_client(monkeypatch):
     monkeypatch.setattr(sc, "get_service_role_client", lambda: client)
     monkeypatch.setattr(sc, "get_supabase_client", lambda *a, **k: client)
     monkeypatch.setattr(main_mod, "get_service_role_client", lambda: client)
+    monkeypatch.setattr(auth_mod, "get_service_role_client", lambda: client)
 
     # Ensure offline, deterministic behavior across all tests:
     real_load_schemes = scheme_loader_mod.load_schemes
