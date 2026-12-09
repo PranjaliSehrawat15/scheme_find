@@ -61,6 +61,16 @@ export async function middleware(request: NextRequest) {
     );
   }
 
+  const { pathname, search } = request.nextUrl;
+  if (
+    process.env.NODE_ENV === "production" &&
+    (pathname === "/test-agents" ||
+      pathname.startsWith("/test-agents/") ||
+      pathname.startsWith("/test-agents."))
+  ) {
+    return new NextResponse("Not Found", { status: 404 });
+  }
+
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
@@ -68,7 +78,6 @@ export async function middleware(request: NextRequest) {
     return NextResponse.next({ request });
   }
 
-  const { pathname, search } = request.nextUrl;
   const isProtectedRoute = isProtected(pathname);
   const authRouteCheck = isAuthRoute(pathname);
 
@@ -146,5 +155,7 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\..*).*)"],
+  matcher: [
+    "/((?!_next/static|_next/image|favicon\\.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|css|js|map|woff2?)$).*)",
+  ],
 };

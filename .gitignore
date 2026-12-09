@@ -20,10 +20,13 @@ __pycache__/
 dist/
 build/
 
-# Env files (never commit secrets)
+# Env files (never commit secrets, but keep .example templates tracked)
 .env
 .env.*
 *.env.*
+!.env.example
+!*.env.example
+!*.env.local.example
 tempjunk/
 
 # Logs

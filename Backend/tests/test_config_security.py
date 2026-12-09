@@ -424,3 +424,94 @@ async def test_delete_user_endpoint_and_cors_headers(
         assert err_resp.status_code == 500
         assert "error_message" in err_resp.json()
         assert err_resp.headers.get("access-control-allow-origin") == "https://schemefind.example.com"
+
+
+@pytest.mark.parametrize("bad_length", ["", "not-a-number", "-1", "+10", "1_000", "10 0"])
+async def test_payload_size_middleware_rejects_invalid_content_length_with_400(
+    isolated_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_length: str,
+) -> None:
+    monkeypatch.setattr("Backend.main.get_settings", lambda: Settings(_env_file=None))
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/intake",
+            content=b"{}",
+            headers={"Content-Length": bad_length, "Content-Type": "application/json"},
+        )
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["processing_status"] == "error"
+    assert body["error_code"] == "invalid_header"
+    assert body["error_message"] == "Invalid Content-Length header."
+
+
+async def test_payload_size_middleware_rejects_non_ascii_digits() -> None:
+    from starlette.requests import Request
+    from Backend.core.guardrails import PayloadSizeLimitMiddleware
+
+    async def _unreachable_next(_request: Request):
+        raise AssertionError("call_next should not run on invalid header")
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/intake",
+        "headers": [(b"content-length", "١٢٣".encode("utf-8"))],
+    }
+    middleware = PayloadSizeLimitMiddleware(app=lambda s, r, se: None)
+    resp = await middleware.dispatch(Request(scope), _unreachable_next)
+    assert resp.status_code == 400
+
+
+async def test_payload_size_middleware_enforces_route_limits_and_boundaries(
+    isolated_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("Backend.main.get_settings", lambda: Settings(_env_file=None))
+    app = create_app()
+    transport = ASGITransport(app=app)
+    two_mb = 2 * 1024 * 1024
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        zero_resp = await client.post(
+            "/api/intake",
+            content=b"",
+            headers={"Content-Length": "0", "Content-Type": "application/json"},
+        )
+        assert zero_resp.status_code == 401
+
+        exact_limit_resp = await client.post(
+            "/api/intake",
+            content=b"{}",
+            headers={"Content-Length": str(two_mb), "Content-Type": "application/json"},
+        )
+        assert exact_limit_resp.status_code == 401
+
+        over_limit_resp = await client.post(
+            "/api/intake",
+            content=b"{}",
+            headers={"Content-Length": str(two_mb + 1), "Content-Type": "application/json"},
+        )
+        assert over_limit_resp.status_code == 413
+        over_body = over_limit_resp.json()
+        assert over_body["processing_status"] == "error"
+        assert over_body["error_code"] == "payload_too_large"
+        assert "2MB" in over_body["error_message"]
+
+        # /api/documents/upload allows up to 11MB (for 10MB files + multipart headers).
+        upload_5mb_resp = await client.post(
+            "/api/documents/upload",
+            content=b"{}",
+            headers={"Content-Length": str(5 * 1024 * 1024)},
+        )
+        assert upload_5mb_resp.status_code == 401
+
+        upload_over_resp = await client.post(
+            "/api/documents/upload",
+            content=b"{}",
+            headers={"Content-Length": str(12 * 1024 * 1024)},
+        )
+        assert upload_over_resp.status_code == 413
+        assert upload_over_resp.json()["error_code"] == "payload_too_large"

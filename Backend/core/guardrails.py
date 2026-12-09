@@ -16,8 +16,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette import status
 
-# Maximum allowed request body size: 2 MB (protects against RAM exhaustion & DoS)
+# Maximum allowed request body size: 2 MB for standard JSON endpoints,
+# and 11 MB for document uploads (accommodating 10 MB files + multipart boundaries).
 MAX_PAYLOAD_SIZE_BYTES = 2 * 1024 * 1024
+MAX_UPLOAD_PAYLOAD_BYTES = 11 * 1024 * 1024
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
 
 # Malicious prompt injection & system jailbreak signatures
 PROMPT_INJECTION_PATTERNS = [
@@ -33,29 +36,36 @@ INJECTION_REGEX = re.compile("|".join(PROMPT_INJECTION_PATTERNS), re.IGNORECASE)
 
 
 class PayloadSizeLimitMiddleware(BaseHTTPMiddleware):
-    """Middleware to reject requests whose Content-Length exceeds MAX_PAYLOAD_SIZE_BYTES."""
+    """Middleware to reject requests whose Content-Length exceeds the route payload limit."""
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        content_length_header = request.headers.get("content-length")
-        if content_length_header:
-            try:
-                content_length = int(content_length_header)
-                if content_length > MAX_PAYLOAD_SIZE_BYTES:
-                    return JSONResponse(
-                        status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
-                        content={
-                            "processing_status": "error",
-                            "error_code": "payload_too_large",
-                            "error_message": f"Payload size ({content_length} bytes) exceeds maximum limit of 2MB.",
-                        },
-                    )
-            except ValueError:
+        if "content-length" in request.headers:
+            raw_length = request.headers["content-length"].strip()
+            if not _ASCII_DIGITS_RE.fullmatch(raw_length):
                 return JSONResponse(
-                    status_code=HTTP_400_BAD_REQUEST,
+                    status_code=status.HTTP_400_BAD_REQUEST,
                     content={
                         "processing_status": "error",
                         "error_code": "invalid_header",
                         "error_message": "Invalid Content-Length header.",
+                    },
+                )
+            content_length = int(raw_length)
+            limit = (
+                MAX_UPLOAD_PAYLOAD_BYTES
+                if request.url.path == "/api/documents/upload"
+                else MAX_PAYLOAD_SIZE_BYTES
+            )
+            if content_length > limit:
+                limit_mb = limit // (1024 * 1024)
+                return JSONResponse(
+                    status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
+                    content={
+                        "processing_status": "error",
+                        "error_code": "payload_too_large",
+                        "error_message": (
+                            f"Payload size ({content_length} bytes) exceeds maximum limit of {limit_mb}MB."
+                        ),
                     },
                 )
         return await call_next(request)
