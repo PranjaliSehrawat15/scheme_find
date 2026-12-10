@@ -1,19 +1,9 @@
 import { createServerClient } from "@supabase/ssr";
 import { type NextRequest, NextResponse } from "next/server";
+import { isProtectedRoute, RECOVERY_COOKIE_NAME } from "@/lib/auth-recovery";
 import { resilientSupabaseFetch } from "@/lib/supabase-fetch";
 
-const protectedRoutes = [
-  "/dashboard",
-  "/documents",
-  "/chat",
-  "/notifications",
-  "/settings",
-  "/profile",
-];
-
 const authRoutes = ["/login", "/register"];
-
-const protectedSet = new Set(protectedRoutes);
 const authSet = new Set(authRoutes);
 
 const BLOCKED_USER_AGENTS = [
@@ -26,14 +16,6 @@ const BLOCKED_USER_AGENTS = [
   "zgrab",
   "nmap",
 ];
-
-function isProtected(pathname: string): boolean {
-  if (protectedSet.has(pathname)) return true;
-  for (const route of protectedSet) {
-    if (pathname.startsWith(route + "/")) return true;
-  }
-  return false;
-}
 
 function isAuthRoute(pathname: string): boolean {
   if (authSet.has(pathname)) return true;
@@ -78,10 +60,10 @@ export async function middleware(request: NextRequest) {
     return NextResponse.next({ request });
   }
 
-  const isProtectedRoute = isProtected(pathname);
+  const protectedRouteCheck = isProtectedRoute(pathname);
   const authRouteCheck = isAuthRoute(pathname);
 
-  if (!isProtectedRoute && !authRouteCheck) {
+  if (!protectedRouteCheck && !authRouteCheck) {
     return NextResponse.next({ request });
   }
 
@@ -121,18 +103,24 @@ export async function middleware(request: NextRequest) {
     if (timer) clearTimeout(timer);
   }
 
-  if (isProtectedRoute && !user) {
+  const inPasswordRecovery = Boolean(
+    user && request.cookies.get(RECOVERY_COOKIE_NAME)?.value === "1"
+  );
+
+  if (protectedRouteCheck && (!user || inPasswordRecovery)) {
     const redirectUrl = request.nextUrl.clone();
-    redirectUrl.pathname = "/login";
+    redirectUrl.pathname = inPasswordRecovery ? "/reset-password" : "/login";
     redirectUrl.search = "";
-    redirectUrl.searchParams.set("redirect", `${pathname}${search}`);
+    if (!inPasswordRecovery) {
+      redirectUrl.searchParams.set("redirect", `${pathname}${search}`);
+    }
     const redirectResponse = NextResponse.redirect(redirectUrl);
     redirectResponse.headers.set("Cache-Control", "no-store, no-cache, must-revalidate, private");
     redirectResponse.headers.set("Pragma", "no-cache");
     return redirectResponse;
   }
 
-  if (authRouteCheck && user) {
+  if (authRouteCheck && user && !inPasswordRecovery) {
     const redirectUrl = request.nextUrl.clone();
     redirectUrl.pathname = "/dashboard";
     redirectUrl.search = "";
@@ -146,7 +134,7 @@ export async function middleware(request: NextRequest) {
   response.headers.set("X-Frame-Options", "DENY");
   response.headers.set("X-XSS-Protection", "1; mode=block");
   response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
-  if (isProtectedRoute) {
+  if (protectedRouteCheck) {
     response.headers.set("Cache-Control", "no-store, no-cache, must-revalidate, private");
     response.headers.set("Pragma", "no-cache");
   }

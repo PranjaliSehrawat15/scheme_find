@@ -10,17 +10,22 @@ import { useAuth } from "@/hooks/useAuth";
 export default function AppLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
-  const { session, loading } = useAuth();
+  const { session, loading, isPasswordRecovery } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
 
   useEffect(() => {
-    if (!loading && !session) {
+    if (loading) return;
+    if (isPasswordRecovery) {
+      router.replace("/reset-password");
+      return;
+    }
+    if (!session) {
       router.replace(`/login?redirect=${encodeURIComponent(pathname)}`);
     }
-  }, [loading, pathname, router, session]);
+  }, [isPasswordRecovery, loading, pathname, router, session]);
 
-  if (loading || !session) {
+  if (loading || !session || isPasswordRecovery) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-gradient-to-b from-white to-warm-paper dark:from-[#0E0C0A] dark:to-[#161311]">
         <div className="h-8 w-8 animate-spin rounded-full border-2 border-ink-navy/10 dark:border-white/20 border-t-signal-orange" />

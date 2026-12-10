@@ -44,7 +44,7 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
           </p>
         )}
         {error && (
-          <p id={feedbackId} className="mt-1 text-xs text-red-500">
+          <p id={feedbackId} role="alert" className="mt-1 text-xs text-red-500">
             {error}
           </p>
         )}

@@ -2,6 +2,15 @@
 
 import { createContext, useEffect, useState, useCallback, useRef, type ReactNode } from "react";
 import { supabase } from "@/lib/supabase";
+import {
+  clearRecoverySession,
+  getInitialResetSignal,
+  isProtectedRoute,
+  isRecoverySessionActive,
+  markRecoverySession,
+  sanitizeRedirectPath,
+  subscribeRecoveryState,
+} from "@/lib/auth-recovery";
 import type { User, Session } from "@supabase/supabase-js";
 import { useRouter } from "next/navigation";
 
@@ -9,11 +18,45 @@ const CONFIG_ERR = "Supabase not configured. Contact the administrator.";
 const NETWORK_ERR =
   "Unable to connect to the authentication service. Please check your internet connection and try again, or contact the administrator if the issue persists.";
 
+function isPkceAuthError(authErr: {
+  message?: unknown;
+  name?: unknown;
+  code?: unknown;
+}, lowerMsg: string): boolean {
+  return (
+    authErr.name === "AuthPKCECodeVerifierMissingError" ||
+    authErr.name === "AuthPKCEGrantCodeExchangeError" ||
+    authErr.code === "pkce_code_verifier_not_found" ||
+    lowerMsg.includes("code verifier")
+  );
+}
+
+export function isOperationalAuthError(err: unknown): boolean {
+  return formatAuthError(err) === NETWORK_ERR;
+}
+
 export function formatAuthError(err: unknown): string {
   if (!err || typeof err !== "object") return NETWORK_ERR;
-  const authErr = err as { message?: unknown; name?: unknown; status?: unknown };
+  const authErr = err as {
+    message?: unknown;
+    name?: unknown;
+    status?: unknown;
+    code?: unknown;
+  };
   const msg = typeof authErr.message === "string" ? authErr.message.trim() : "";
   const lower = msg.toLowerCase();
+
+  if (isPkceAuthError(authErr, lower)) {
+    if (
+      authErr.name === "AuthPKCECodeVerifierMissingError" ||
+      authErr.code === "pkce_code_verifier_not_found" ||
+      lower.includes("code verifier")
+    ) {
+      return "This reset link could not be verified in this browser. Please open the link in the same browser where you requested it, or request a new reset link.";
+    }
+    return "This password reset link is invalid or has expired.";
+  }
+
   if (
     !msg ||
     msg === "{}" ||
@@ -25,13 +68,34 @@ export function formatAuthError(err: unknown): string {
   ) {
     return NETWORK_ERR;
   }
+
+  if (
+    authErr.code === "over_email_send_rate_limit" ||
+    lower.includes("email rate limit")
+  ) {
+    return "Too many email requests were sent recently. Please wait a while before trying again.";
+  }
+
+  if (
+    authErr.status === 429 ||
+    lower.includes("rate limit") ||
+    lower.includes("too many requests")
+  ) {
+    return "Too many requests were made recently. Please wait a while before trying again.";
+  }
+
   return msg;
 }
+
+type SignOutOptions = {
+  redirect?: boolean;
+};
 
 type AuthState = {
   user: User | null;
   session: Session | null;
   loading: boolean;
+  isPasswordRecovery: boolean;
   signIn: (email: string, password: string, redirectPath?: string) => Promise<{ error?: string }>;
   signUp: (
     email: string,
@@ -39,13 +103,14 @@ type AuthState = {
     fullName: string,
     profileData?: Record<string, any>
   ) => Promise<{ error?: string; data?: { user: User | null; session: Session | null } }>;
-  signOut: (redirectPath?: string) => Promise<void>;
+  signOut: (redirectPath?: string, options?: SignOutOptions) => Promise<void>;
 };
 
 export const AuthContext = createContext<AuthState>({
   user: null,
   session: null,
   loading: true,
+  isPasswordRecovery: false,
   signIn: async () => ({ error: undefined }),
   signUp: async () => ({ error: undefined, data: undefined }),
   signOut: async () => {},
@@ -55,6 +120,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const router = useRouter();
   const inFlightSyncRef = useRef<string | null>(null);
 
@@ -124,6 +190,59 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let isMounted = true;
+    const unsubscribeRecovery = subscribeRecoveryState((active) => {
+      if (isMounted) setIsPasswordRecovery(active);
+    });
+
+    const getMisroutedHashTarget = (): string | null => {
+      if (typeof window === "undefined") return null;
+      const pathname = window.location.pathname;
+      if (pathname === "/reset-password") return null;
+      const initial = getInitialResetSignal();
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+      const hasHashRecovery =
+        hashParams.get("type") === "recovery" ||
+        (initial?.pathname === pathname && initial?.hashType === "recovery");
+      if (hasHashRecovery && window.location.hash) {
+        return `/reset-password${window.location.hash}`;
+      }
+      return null;
+    };
+
+    const redirectMisroutedRecoveryIfNeeded = (
+      isExplicitRecoveryEvent: boolean,
+      hasVerifiedSession: boolean,
+    ) => {
+      if (typeof window === "undefined") return;
+      const pathname = window.location.pathname;
+      if (pathname === "/reset-password") return;
+
+      const hashTarget = getMisroutedHashTarget();
+      if (hashTarget) {
+        window.location.replace(hashTarget);
+        return;
+      }
+
+      if (isExplicitRecoveryEvent) {
+        window.location.replace("/reset-password");
+        return;
+      }
+
+      const initial = getInitialResetSignal();
+      const landedWithCode = initial?.pathname === pathname && Boolean(initial?.code);
+      if (hasVerifiedSession && isRecoverySessionActive() && (isProtectedRoute(pathname) || landedWithCode)) {
+        window.location.replace("/reset-password");
+      }
+    };
+
+    const initialHashTarget = getMisroutedHashTarget();
+    if (initialHashTarget) {
+      window.location.replace(initialHashTarget);
+      return () => {
+        isMounted = false;
+        unsubscribeRecovery();
+      };
+    }
 
     // Safety fallback timeout: Ensures loading never hangs indefinitely on unreachable networks
     const safetyTimer = setTimeout(() => {
@@ -146,16 +265,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         if (isMounted) {
           if (data?.session) {
+            const recoveryActive = isRecoverySessionActive();
             setSession(data.session);
             setUser(data.session.user ?? null);
+            setIsPasswordRecovery(recoveryActive);
             setLoading(false);
-            // Self-heal profile in the background without blocking the UI
-            if (data.session.user) {
+            if (recoveryActive) {
+              redirectMisroutedRecoveryIfNeeded(false, true);
+            } else if (data.session.user) {
+              // Self-heal profile in the background without blocking the UI
               void ensureUserProfile(data.session.user);
             }
           } else {
+            clearRecoverySession();
             setSession(null);
             setUser(null);
+            setIsPasswordRecovery(false);
             setLoading(false);
           }
         }
@@ -171,15 +296,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     checkSession();
 
-    if (!supabase) return () => clearTimeout(safetyTimer);
+    if (!supabase) {
+      return () => {
+        isMounted = false;
+        clearTimeout(safetyTimer);
+        unsubscribeRecovery();
+      };
+    }
 
-    const { data: listener } = supabase.auth.onAuthStateChange(async (_event, session) => {
+    const { data: listener } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (!isMounted) return;
+      if (event === "PASSWORD_RECOVERY") {
+        markRecoverySession();
+        setIsPasswordRecovery(true);
+        if (session) redirectMisroutedRecoveryIfNeeded(true, true);
+      } else if (event === "SIGNED_OUT" || !session) {
+        clearRecoverySession();
+        setIsPasswordRecovery(false);
+      } else {
+        setIsPasswordRecovery(isRecoverySessionActive());
+      }
+
       if (session) {
         setSession(session);
         setUser(session.user ?? null);
         setLoading(false);
-        if (session.user) {
+        if (session.user && event !== "PASSWORD_RECOVERY" && !isRecoverySessionActive()) {
           void ensureUserProfile(session.user);
         }
       } else {
@@ -192,6 +334,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       isMounted = false;
       clearTimeout(safetyTimer);
+      unsubscribeRecovery();
       listener?.subscription.unsubscribe();
     };
   }, [ensureUserProfile]);
@@ -201,7 +344,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
       if (error) return { error: formatAuthError(error) };
-      const target = redirectPath || "/dashboard";
+      clearRecoverySession();
+      setIsPasswordRecovery(false);
+      const target = sanitizeRedirectPath(redirectPath, "/dashboard");
       router.refresh();
       if (typeof window !== "undefined") {
         window.location.href = target;
@@ -233,33 +378,43 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         },
       });
       if (error) return { error: formatAuthError(error) };
+      if (data?.session) {
+        clearRecoverySession();
+        setIsPasswordRecovery(false);
+      }
       return { data };
     } catch (e) {
       return { error: formatAuthError(e) };
     }
   }, []);
 
-  const signOut = useCallback(async (redirectPath?: string) => {
-    setUser(null);
-    setSession(null);
-    
-    // Forcibly clear all Supabase client-side cookies to prevent middleware auto-login bypass
-    if (typeof document !== "undefined") {
-      document.cookie.split(";").forEach((cookie) => {
-        const eqPos = cookie.indexOf("=");
-        const name = eqPos > -1 ? cookie.substring(0, eqPos).trim() : cookie.trim();
-        if (name.startsWith("sb-")) {
-          document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;`;
-        }
-      });
+  const signOut = useCallback(async (redirectPath?: string, options?: SignOutOptions) => {
+    try {
+      if (supabase) {
+        await supabase.auth.signOut();
+      }
+    } catch {
+      /* ignore server signOut network errors; still clear local session state */
+    } finally {
+      setUser(null);
+      setSession(null);
+      setIsPasswordRecovery(false);
+      clearRecoverySession();
+
+      // Clear Supabase client-side cookies after server revocation to prevent middleware auto-login
+      if (typeof document !== "undefined") {
+        document.cookie.split(";").forEach((cookie) => {
+          const eqPos = cookie.indexOf("=");
+          const name = eqPos > -1 ? cookie.substring(0, eqPos).trim() : cookie.trim();
+          if (name.startsWith("sb-")) {
+            document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;`;
+          }
+        });
+      }
     }
 
-    if (supabase) {
-      try {
-        await supabase.auth.signOut();
-      } catch { /* ignore */ }
-    }
-    const target = redirectPath || "/";
+    if (options?.redirect === false) return;
+    const target = sanitizeRedirectPath(redirectPath, "/");
     if (typeof window !== "undefined") {
       window.location.href = target;
     } else {
@@ -268,7 +423,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [router]);
 
   return (
-    <AuthContext.Provider value={{ user, session, loading, signIn, signUp, signOut }}>
+    <AuthContext.Provider value={{ user, session, loading, isPasswordRecovery, signIn, signUp, signOut }}>
       {children}
     </AuthContext.Provider>
   );
